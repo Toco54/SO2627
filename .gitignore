@@ -66,7 +66,7 @@ vcpkg_installed/
 Testing/
 .cache/
 /.vs
-
+.vscode/
 # Executaveis Linux do projeto
 central
 estafeta
