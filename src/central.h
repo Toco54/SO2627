@@ -12,11 +12,10 @@
 #include <fcntl.h>
 #include <errno.h>
 
-#define DEF_MAXESTAFETAS 10
-#define DEF_PRAZOACEITA 30
-#define MAX_PEDIDOS_ESPERA 30
-#define LOCK_FILE "/tmp/central_so2627.lock"
+#include "protocolo.h"
 
+// Constantes específicas da central
+#define LOCK_FILE "/tmp/central_so2627.lock"
 
 typedef struct {
     int recebidos;
@@ -35,13 +34,17 @@ typedef struct {
     Estatisticas stats;
 } CentralState;
 
+// "Livro de registo" dos recursos criados/abertos pela central.
+// -1 = ainda não criado/aberto. Ao encerrar, liberta-se só o que
+// foi criado, pela ordem inversa da criação.
 typedef struct {
-    char tipo[12];     
-    char corpo[50];    
-} Mensagem;
+    int lock_criado;
+    int pipe_c2t[2];      // Central -> Tarifador
+    int pipe_t2c[2];      // Tarifador -> Central
+    pid_t pid_tarifador;
+} DadosControlo;
 
-
-void verifica_instancia_unica();
-void inicializa_estado(CentralState *estado);
+int verifica_instancia_unica(void);
+int inicializa_estado(CentralState *estado);
 
 #endif
