@@ -258,6 +258,8 @@ while (1) {
                 printf("-------------------------------\n");
             }
         }
+        //TASK 5
+        
         else if (strcmp(comando, "pedido") == 0) {
             // Extrair os argumentos seguintes usando strtok
             char *origem = strtok(NULL, " ");
