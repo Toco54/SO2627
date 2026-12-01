@@ -42,7 +42,29 @@
 // Por isso, o "resto" de cada mensagem está numa sub-estrutura
 // separada, lida diretamente com read_all(fd, &msg.dados, sizeof(...)).
 // Estas sub-estruturas só têm campos char, logo não há padding
-// entre o tipo[12] e os dados (verificado pelos // ============================================================
+// entre o tipo[12] e os dados: o que o emissor escreve a seguir
+// aos 12 bytes do tipo é exatamente o que o recetor lê.
+// ============================================================
+
+// Gerador -> Central (estrutura dada no enunciado, de uso obrigatório)
+typedef struct {
+    char tipo[TAM_TIPO];   // "pedido"
+    char corpo[TAM_CORPO]; // "<id> <origem> <destino> <peso>"
+} Mensagem;
+
+// Estafeta -> Central (registo inicial)
+typedef struct {
+    char username[MAX_USERNAME];
+    char pipe_c2e[MAX_PIPE_NAME]; // Named pipe Central -> Estafeta
+    char pipe_e2c[MAX_PIPE_NAME]; // Named pipe Estafeta -> Central
+} DadosRegisto;
+
+typedef struct {
+    char tipo[TAM_TIPO]; // "RegistoEst"
+    DadosRegisto dados;
+} MsgRegistoEstafeta;
+
+// ============================================================
 // MENSAGENS QUE PASSAM NOS PIPES DE CADA ESTAFETA
 // ============================================================
 
