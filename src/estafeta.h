@@ -3,10 +3,6 @@
 
 #include "protocolo.h"
 
-// Estados possíveis de um estafeta
-#define ESTADO_LIVRE 0
-#define ESTADO_OCUPADO 1
-
 // Estrutura para guardar os dados da entrega atual do estafeta
 typedef struct {
     int id_pedido;

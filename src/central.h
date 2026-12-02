@@ -11,11 +11,24 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <time.h>
+#include <pthread.h>
 
 #include "protocolo.h"
 
 // Constantes específicas da central
 #define LOCK_FILE "/tmp/central_so2627.lock"
+
+// Até 30 pedidos POR_ATRIBUIR + 1 pedido EM_CURSO por estafeta
+#define MAX_TOTAL_PEDIDOS (MAX_PEDIDOS_ESPERA + MAX_ESTAFETAS_LIMITE)
+
+// ---------- Estados do ciclo de vida de um pedido ----------
+#define PEDIDO_INATIVO 0       // slot livre no array
+#define PEDIDO_POR_ATRIBUIR 1
+#define PEDIDO_EM_CURSO 2
+#define PEDIDO_CONCLUIDO 3
+#define PEDIDO_EXPIRADO 4
+#define PEDIDO_PERDIDO 5
 
 typedef struct {
     int recebidos;
@@ -26,25 +39,99 @@ typedef struct {
     float valor_total;
 } Estatisticas;
 
+// Um colaborador (estafeta) ligado à central
+typedef struct {
+    int ativo;                        // 1 = slot ocupado, 0 = slot livre
+    char username[MAX_USERNAME];
+    char pipe_c2e[MAX_PIPE_NAME];     // Central -> Estafeta
+    char pipe_e2c[MAX_PIPE_NAME];     // Estafeta -> Central
+    int fd_c2e;
+    int fd_e2c;
+    int estado;                       // ESTADO_LIVRE ou ESTADO_OCUPADO
+    int id_pedido_atual;              // -1 se livre
+    int entregas_concluidas;
+    float total_ganho;
+    time_t ultima_atividade;          // última mensagem/Ping recebido
+    pthread_t tid;                    // thread que atende este estafeta
+} EstafetaInfo;
+
+// Um pedido de entrega
+typedef struct {
+    int estado;                       // PEDIDO_INATIVO, PEDIDO_POR_ATRIBUIR, ...
+    int id;
+    char origem[MAX_LOCAL];
+    char destino[MAX_LOCAL];
+    float peso;
+    float distancia_km;
+    float valor_euros;
+    int tempo_restante;               // segundos até expirar (só conta em POR_ATRIBUIR)
+    char estafeta_username[MAX_USERNAME]; // "" se não está EM_CURSO
+} PedidoInfo;
+
+// ============================================================
+// HIERARQUIA DE AQUISIÇÃO DOS MUTEXES (evita deadlocks)
+//
+//      mut_tarifador  ->  mut_estado  ->  mut_stdout
+//
+// Quando uma thread precisa de mais do que um mutex, adquire-os
+// SEMPRE por esta ordem e liberta-os pela ordem inversa.
+// Exemplos:
+//  - Quem tem mut_estado pode pedir mut_stdout (para escrever).
+//  - Quem tem mut_estado NUNCA pede mut_tarifador.
+//  - Quem tem mut_stdout NÃO pede mais nenhum mutex.
+// A variável condicional cond_encerra usa o mut_estado.
+// ============================================================
+
 typedef struct {
     int max_estafetas;
-    int prazo_aceita;
+    int prazo_aceita;                 // pode mudar em execução (comando prazo)
     char bin_dir[256];
     char central_pipe[256];
     Estatisticas stats;
+
+    // Estafetas ligados (até MAX_ESTAFETAS_LIMITE)
+    EstafetaInfo estafetas[MAX_ESTAFETAS_LIMITE];
+    int num_estafetas_ativos;
+
+    // Pedidos (até 30 POR_ATRIBUIR + os EM_CURSO)
+    PedidoInfo pedidos[MAX_TOTAL_PEDIDOS];
+    int num_pedidos_por_atribuir;
+
+    // Sincronização
+    pthread_mutex_t mut_estado;       // arrays, estatísticas e prazo_aceita
+    pthread_mutex_t mut_tarifador;    // par write/read com o tarifador
+    pthread_mutex_t mut_stdout;       // escrita no terminal do administrador
+    pthread_cond_t cond_encerra;      // acorda threads em espera no encerramento
 } CentralState;
 
 // "Livro de registo" dos recursos criados/abertos pela central.
-// -1 = ainda não criado/aberto. Ao encerrar, liberta-se só o que
+// -1 / 0 = ainda não criado. Ao encerrar, liberta-se só o que
 // foi criado, pela ordem inversa da criação.
 typedef struct {
     int lock_criado;
     int pipe_c2t[2];      // Central -> Tarifador
     int pipe_t2c[2];      // Tarifador -> Central
     pid_t pid_tarifador;
+    int sync_criada;      // 1 se os mutexes/cond foram inicializados
+    CentralState *estado; // para destruir os mutexes/cond no fim
 } DadosControlo;
 
 int verifica_instancia_unica(void);
 int inicializa_estado(CentralState *estado);
+int inicializa_sincronizacao(CentralState *estado);
+void destroi_sincronizacao(CentralState *estado);
+
+// Funções de gestão dos arrays.
+// TODAS assumem que quem as chama já tem o mut_estado.
+int procura_estafeta(CentralState *estado, const char *username);
+int adiciona_estafeta(CentralState *estado, const char *username,
+                      const char *pipe_c2e, const char *pipe_e2c);
+void remove_estafeta(CentralState *estado, int i);
+
+int procura_pedido(CentralState *estado, int id);
+int cria_pedido(CentralState *estado, int id, const char *origem, const char *destino,
+                float peso, float distancia_km, float valor_euros);
+void muda_estado_pedido(CentralState *estado, int i, int novo_estado);
+int conta_pedidos_por_atribuir(CentralState *estado);
 
 #endif

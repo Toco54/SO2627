@@ -20,6 +20,10 @@
 #define DEF_INTMIN 2
 #define DEF_INTMAX 10
 
+// ---------- Estados de um estafeta (usados na central e no estafeta) ----------
+#define ESTADO_LIVRE 0
+#define ESTADO_OCUPADO 1
+
 // ---------- Tamanhos dos campos comuns ----------
 #define TAM_TIPO 12
 #define TAM_CORPO 50
