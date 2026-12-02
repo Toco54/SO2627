@@ -27,6 +27,12 @@ typedef struct {
     int entregas_concluidas;
     float ganhos_totais;
     EntregaAtual entrega_atual;
+
+    // Registo dos recursos abertos/criados (para libertar ao sair)
+    int fd_c2e;                   // descritor do pipe c2e (-1 = fechado)
+    int fd_e2c;                   // descritor do pipe e2c (-1 = fechado)
+    int c2e_criado;               // 1 se o FIFO c2e foi criado com mkfifo
+    int e2c_criado;               // 1 se o FIFO e2c foi criado com mkfifo
 } EstafetaState;
 
 #endif
