@@ -69,6 +69,18 @@ typedef struct {
     char estafeta_username[MAX_USERNAME]; // "" se não está EM_CURSO
 } PedidoInfo;
 
+struct CentralState;
+
+// Dados passados à thread dedicada de cada estafeta (Issue #7).
+// Ficam guardados no CentralState, um por slot de estafeta.
+typedef struct {
+    int continua;               // 0 = a thread deve terminar (encerramento)
+    int indice;                 // posição do estafeta no array
+    int criada;                 // 1 = thread criada e ainda sem pthread_join
+    pthread_t tid;
+    struct CentralState *estado;
+} DadosThreadEstafeta;
+
 // ============================================================
 // HIERARQUIA DE AQUISIÇÃO DOS MUTEXES (evita deadlocks)
 //
@@ -83,7 +95,7 @@ typedef struct {
 // A variável condicional cond_encerra usa o mut_estado.
 // ============================================================
 
-typedef struct {
+typedef struct CentralState {
     int max_estafetas;
     int prazo_aceita;                 // pode mudar em execução (comando prazo)
     char bin_dir[256];
@@ -93,6 +105,7 @@ typedef struct {
     // Estafetas ligados (até MAX_ESTAFETAS_LIMITE)
     EstafetaInfo estafetas[MAX_ESTAFETAS_LIMITE];
     int num_estafetas_ativos;
+    DadosThreadEstafeta threads_estafeta[MAX_ESTAFETAS_LIMITE]; // uma thread por estafeta
 
     // Pedidos (até 30 POR_ATRIBUIR + os EM_CURSO)
     PedidoInfo pedidos[MAX_TOTAL_PEDIDOS];
@@ -150,5 +163,7 @@ void muda_estado_pedido(CentralState *estado, int i, int novo_estado);
 int conta_pedidos_por_atribuir(CentralState *estado);
 
 void *thread_recetora_pipe(void *arg);
+void *thread_estafeta(void *arg);
+void desbloqueia_thread_estafeta(EstafetaInfo *e);
 
 #endif

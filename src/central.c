@@ -39,15 +39,37 @@ void liberta_recursos(DadosControlo *pdc) {
         pdc->recetora_criada = 0;
     }
 
-    // 2. Estafetas ligados: fecha os seus pipes (o estafeta recebe EOF
-    //    no c2e, percebe que a central terminou e sai)
+    // 2. Estafetas ligados
     if (pdc->sync_criada) {
+        CentralState *st = pdc->estado;
         int i;
-        pthread_mutex_lock(&pdc->estado->mut_estado);
+
+        // 2a. Pede às threads dos estafetas para terminar: continua = 0 e
+        //     uma mensagem no e2c para desbloquear o read (como na recetora)
+        pthread_mutex_lock(&st->mut_estado);
+        for (i = 0; i < MAX_ESTAFETAS_LIMITE; i++) {
+            if (st->threads_estafeta[i].criada && st->estafetas[i].ativo) {
+                st->threads_estafeta[i].continua = 0;
+                desbloqueia_thread_estafeta(&st->estafetas[i]);
+            }
+        }
+        pthread_mutex_unlock(&st->mut_estado);
+
+        // 2b. Espera por todas (sem ter o mut_estado, que elas podem precisar)
+        for (i = 0; i < MAX_ESTAFETAS_LIMITE; i++) {
+            if (st->threads_estafeta[i].criada) {
+                pthread_join(st->threads_estafeta[i].tid, NULL);
+                st->threads_estafeta[i].criada = 0;
+            }
+        }
+
+        // 2c. Fecha os pipes dos estafetas (o estafeta recebe EOF no c2e,
+        //     percebe que a central terminou e sai)
+        pthread_mutex_lock(&st->mut_estado);
         for (i = 0; i < MAX_ESTAFETAS_LIMITE; i++)
-            if (pdc->estado->estafetas[i].ativo)
-                remove_estafeta(pdc->estado, i);
-        pthread_mutex_unlock(&pdc->estado->mut_estado);
+            if (st->estafetas[i].ativo)
+                remove_estafeta(st, i);
+        pthread_mutex_unlock(&st->mut_estado);
     }
 
     // 3. Fecha a escrita para o tarifador: ele recebe EOF no stdin e termina
@@ -135,6 +157,10 @@ int inicializa_estado(CentralState *estado) {
         estado->estafetas[i].fd_c2e = -1;
         estado->estafetas[i].fd_e2c = -1;
         estado->estafetas[i].id_pedido_atual = -1;
+        estado->threads_estafeta[i].criada = 0;
+        estado->threads_estafeta[i].continua = 0;
+        estado->threads_estafeta[i].indice = i;
+        estado->threads_estafeta[i].estado = estado;
     }
     estado->num_estafetas_ativos = 0;
 
@@ -517,12 +543,252 @@ void trata_pedido_gerador(DadosRecetora *ptd, Mensagem *msg) {
 }
 
 
+// ============================================================
+// THREAD DEDICADA DE CADA ESTAFETA (Issue #7)
+// ============================================================
+
+// Envia a um estafeta todos os pedidos POR_ATRIBUIR ainda dentro do prazo.
+// Assume que quem chama já tem o mut_estado.
+void envia_pendentes(CentralState *st, int idx_estafeta) {
+    int i;
+    for (i = 0; i < MAX_TOTAL_PEDIDOS; i++)
+        if (st->pedidos[i].estado == PEDIDO_POR_ATRIBUIR && st->pedidos[i].tempo_restante > 0)
+            envia_anuncio(&st->estafetas[idx_estafeta], &st->pedidos[i]);
+}
+
+
+// Anuncia um pedido a todos os estafetas ativos e LIVRES, exceto um
+// (exceto = -1 para não excluir nenhum).
+// Assume que quem chama já tem o mut_estado.
+void anuncia_a_livres(CentralState *st, int idx_pedido, int exceto) {
+    int i;
+    for (i = 0; i < MAX_ESTAFETAS_LIMITE; i++) {
+        EstafetaInfo *e = &st->estafetas[i];
+        if (i != exceto && e->ativo && e->estado == ESTADO_LIVRE && e->fd_c2e != -1)
+            envia_anuncio(e, &st->pedidos[idx_pedido]);
+    }
+}
+
+
+// Escreve uma mensagem no e2c de um estafeta para desbloquear o read
+// da thread dele (usado no encerramento). O_NONBLOCK: nunca fica parado.
+void desbloqueia_thread_estafeta(EstafetaInfo *e) {
+    MsgAcaoEstafeta msg;
+    int fd = open(e->pipe_e2c, O_WRONLY | O_NONBLOCK);
+
+    if (fd == -1)
+        return;     // o estafeta já fechou o pipe: a thread já recebeu EOF
+    memset(&msg, 0, sizeof(msg));
+    strncpy(msg.tipo, MSG_ENCERRA, TAM_TIPO - 1);
+    write_all(fd, &msg, sizeof(msg));
+    close(fd);
+}
+
+
+// "Aceita": arbitragem atómica. Todo o teste e a mudança de estado são
+// feitos com o mut_estado, por isso, se dois estafetas aceitarem o mesmo
+// pedido ao mesmo tempo, só o primeiro a obter o mutex fica com ele.
+void trata_aceita(CentralState *st, int idx, MsgAcaoEstafeta *acao) {
+    EstafetaInfo *e = &st->estafetas[idx];
+    MsgRespostaCentral resp;
+    char texto[256];
+    int ip, fd_c2e;
+
+    memset(&resp, 0, sizeof(resp));
+    strcpy(resp.tipo, MSG_RESP_ACEITA);
+
+    pthread_mutex_lock(&st->mut_estado);
+    fd_c2e = e->fd_c2e;
+    ip = procura_pedido(st, acao->id_pedido);
+
+    if (e->estado == ESTADO_OCUPADO) {
+        resp.sucesso = 0;
+        strcpy(resp.mensagem, "Ja tens uma entrega em curso");
+    } else if (ip == -1) {
+        resp.sucesso = 0;
+        strcpy(resp.mensagem, "pedido inexistente ou ja expirado");
+    } else if (st->pedidos[ip].estado != PEDIDO_POR_ATRIBUIR) {
+        resp.sucesso = 0;
+        strcpy(resp.mensagem, "pedido ja atribuido a outro estafeta");
+    } else if (st->pedidos[ip].tempo_restante <= 0) {
+        resp.sucesso = 0;
+        strcpy(resp.mensagem, "o prazo de aceitacao expirou");
+    } else {
+        // Vencedor: o tempo_restante fica congelado no valor atual
+        muda_estado_pedido(st, ip, PEDIDO_EM_CURSO);   // também faz num_pedidos_por_atribuir--
+        strncpy(st->pedidos[ip].estafeta_username, e->username, MAX_USERNAME - 1);
+        e->estado = ESTADO_OCUPADO;
+        e->id_pedido_atual = acao->id_pedido;
+        st->stats.atribuidos++;
+        resp.sucesso = 1;
+        snprintf(resp.mensagem, sizeof(resp.mensagem), "pedido #%d atribuido", acao->id_pedido);
+    }
+    pthread_mutex_unlock(&st->mut_estado);
+
+    write_all(fd_c2e, &resp, sizeof(resp));
+
+    if (resp.sucesso)
+        snprintf(texto, sizeof(texto), "[ACEITA] '%s' ficou com o pedido #%d.",
+                 e->username, acao->id_pedido);
+    else
+        snprintf(texto, sizeof(texto), "[ACEITA] '%s' pediu o #%d: recusado (%s).",
+                 e->username, acao->id_pedido, resp.mensagem);
+    escreve_log(st, texto);
+}
+
+
+// "Entregue": conclui a entrega e volta a enviar os pedidos pendentes
+void trata_entregue(CentralState *st, int idx) {
+    EstafetaInfo *e = &st->estafetas[idx];
+    char texto[256];
+    int ip, id;
+    float valor;
+
+    pthread_mutex_lock(&st->mut_estado);
+    id = e->id_pedido_atual;
+    ip = (id != -1) ? procura_pedido(st, id) : -1;
+
+    if (e->estado != ESTADO_OCUPADO || ip == -1 || st->pedidos[ip].estado != PEDIDO_EM_CURSO) {
+        pthread_mutex_unlock(&st->mut_estado);
+        snprintf(texto, sizeof(texto), "[ENTREGUE] '%s' sem entrega em curso: ignorado.", e->username);
+        escreve_log(st, texto);
+        return;
+    }
+
+    valor = st->pedidos[ip].valor_euros;
+    e->entregas_concluidas++;
+    e->total_ganho += valor;
+    st->stats.valor_total += valor;
+    st->stats.concluidos++;
+    muda_estado_pedido(st, ip, PEDIDO_CONCLUIDO);   // liberta o slot do pedido
+    e->estado = ESTADO_LIVRE;
+    e->id_pedido_atual = -1;
+
+    // Voltou a estar livre: recebe já os pedidos disponíveis
+    envia_pendentes(st, idx);
+    pthread_mutex_unlock(&st->mut_estado);
+
+    snprintf(texto, sizeof(texto), "[ENTREGUE] '%s' concluiu o pedido #%d (%.2f euros).",
+             e->username, id, valor);
+    escreve_log(st, texto);
+}
+
+
+// Estafeta que sai: ordeiramente ("Sai") ou porque desapareceu (EOF).
+// Se tinha uma entrega em curso:
+//  - saída ordeira: o pedido volta a POR_ATRIBUIR com o tempo que tinha
+//    quando foi aceite e é reanunciado (ou expira já, se o tempo acabou);
+//  - desaparecimento: o pedido fica PERDIDO.
+void trata_saida(CentralState *st, int idx, int ordeira) {
+    EstafetaInfo *e = &st->estafetas[idx];
+    char texto[256], nome[MAX_USERNAME];
+    int ip, id;
+
+    pthread_mutex_lock(&st->mut_estado);
+    strcpy(nome, e->username);
+    id = e->id_pedido_atual;
+    ip = (id != -1) ? procura_pedido(st, id) : -1;
+
+    if (ip != -1 && st->pedidos[ip].estado == PEDIDO_EM_CURSO) {
+        if (ordeira == 0) {
+            muda_estado_pedido(st, ip, PEDIDO_PERDIDO);
+            st->stats.perdidos++;
+            snprintf(texto, sizeof(texto),
+                     "[DESAPARECIDO] '%s' perdeu a ligacao. Pedido #%d perdido.", nome, id);
+        } else if (st->pedidos[ip].tempo_restante <= 0) {
+            muda_estado_pedido(st, ip, PEDIDO_EXPIRADO);
+            st->stats.expirados++;
+            snprintf(texto, sizeof(texto),
+                     "[SAI] '%s' saiu. Pedido #%d devolvido sem tempo restante: expirou.", nome, id);
+        } else {
+            muda_estado_pedido(st, ip, PEDIDO_POR_ATRIBUIR);  // tempo_restante fica igual
+            anuncia_a_livres(st, ip, idx);
+            snprintf(texto, sizeof(texto),
+                     "[SAI] '%s' saiu. Pedido #%d devolvido (%d s restantes) e reanunciado.",
+                     nome, id, st->pedidos[ip].tempo_restante);
+        }
+    } else if (ordeira) {
+        snprintf(texto, sizeof(texto), "[SAI] '%s' saiu.", nome);
+    } else {
+        snprintf(texto, sizeof(texto), "[DESAPARECIDO] '%s' perdeu a ligacao.", nome);
+    }
+
+    remove_estafeta(st, idx);   // ativo = 0, fecha fd_c2e/fd_e2c, unlink dos pipes
+    pthread_mutex_unlock(&st->mut_estado);
+
+    escreve_log(st, texto);
+}
+
+
+// Lê continuamente o e2c de um estafeta: primeiro os 12 bytes do tipo,
+// depois o resto da MsgAcaoEstafeta
+void *thread_estafeta(void *arg) {
+    DadosThreadEstafeta *ptd = (DadosThreadEstafeta *) arg;
+    CentralState *st = ptd->estado;
+    int idx = ptd->indice;
+    MsgAcaoEstafeta acao;
+    int fd, res;
+
+    pthread_mutex_lock(&st->mut_estado);
+    fd = st->estafetas[idx].fd_e2c;
+    pthread_mutex_unlock(&st->mut_estado);
+
+    while (ptd->continua) {
+        res = read_all(fd, acao.tipo, TAM_TIPO);
+
+        if (ptd->continua == 0)
+            break;              // encerramento da central: quem limpa é a liberta_recursos
+
+        if (res == -1 && errno == EINTR)
+            continue;           // interrompido por um sinal
+
+        if (res != TAM_TIPO) {
+            // EOF (0) ou erro: o estafeta fechou o pipe ou morreu
+            trata_saida(st, idx, 0);
+            return NULL;
+        }
+
+        if (read_all(fd, (char *) &acao + TAM_TIPO, sizeof(acao) - TAM_TIPO)
+                != (int) (sizeof(acao) - TAM_TIPO)) {
+            trata_saida(st, idx, 0);
+            return NULL;
+        }
+        acao.tipo[TAM_TIPO - 1] = '\0';
+
+        // Qualquer mensagem válida conta como sinal de vida
+        pthread_mutex_lock(&st->mut_estado);
+        st->estafetas[idx].ultima_atividade = time(NULL);
+        pthread_mutex_unlock(&st->mut_estado);
+
+        if (strcmp(acao.tipo, MSG_ACEITA) == 0) {
+            trata_aceita(st, idx, &acao);
+        }
+        else if (strcmp(acao.tipo, MSG_ENTREGUE) == 0) {
+            trata_entregue(st, idx);
+        }
+        else if (strcmp(acao.tipo, MSG_SAI) == 0) {
+            trata_saida(st, idx, 1);
+            return NULL;
+        }
+        else if (strcmp(acao.tipo, MSG_PING) == 0) {
+            // já atualizou ultima_atividade; não escreve nada no terminal
+        }
+        else {
+            char texto[64];
+            snprintf(texto, sizeof(texto), "[ESTAFETA] Mensagem desconhecida: '%s'", acao.tipo);
+            escreve_log(st, texto);
+        }
+    }
+    return NULL;
+}
+
+
 // Mensagem "RegistoEst" vinda de um estafeta
 void trata_registo_estafeta(DadosRecetora *ptd, MsgRegistoEstafeta *reg) {
     CentralState *st = ptd->estado;
     MsgRespostaRegisto resp;
     char texto[256];
-    int fd_c2e, fd_e2c, idx, i;
+    int fd_c2e, fd_e2c, idx;
     long fflags;
 
     reg->dados.username[MAX_USERNAME - 1] = '\0';
@@ -598,16 +864,32 @@ void trata_registo_estafeta(DadosRecetora *ptd, MsgRegistoEstafeta *reg) {
         return;
     }
 
-    // 5. Completa o registo e envia-lhe os pedidos que ainda estão por atribuir
+    // 5. Se a thread de um estafeta anterior neste slot já terminou,
+    //    falta fazer-lhe o join antes de reutilizar os dados do slot
+    if (st->threads_estafeta[idx].criada) {
+        pthread_join(st->threads_estafeta[idx].tid, NULL);
+        st->threads_estafeta[idx].criada = 0;
+    }
+
+    // 6. Completa o registo, lança a thread dedicada e envia os pendentes
     pthread_mutex_lock(&st->mut_estado);
     st->estafetas[idx].fd_e2c = fd_e2c;
     st->estafetas[idx].ultima_atividade = time(NULL);
 
-    // A thread dedicada deste estafeta é lançada na Issue #7
+    st->threads_estafeta[idx].continua = 1;
+    if (pthread_create(&st->threads_estafeta[idx].tid, NULL, thread_estafeta,
+                       &st->threads_estafeta[idx]) != 0) {
+        remove_estafeta(st, idx);
+        pthread_mutex_unlock(&st->mut_estado);
+        snprintf(texto, sizeof(texto), "[REGISTO] '%s': falha ao criar a thread do estafeta.",
+                 reg->dados.username);
+        escreve_log(st, texto);
+        return;
+    }
+    st->threads_estafeta[idx].criada = 1;
+    st->estafetas[idx].tid = st->threads_estafeta[idx].tid;
 
-    for (i = 0; i < MAX_TOTAL_PEDIDOS; i++)
-        if (st->pedidos[i].estado == PEDIDO_POR_ATRIBUIR && st->pedidos[i].tempo_restante > 0)
-            envia_anuncio(&st->estafetas[idx], &st->pedidos[i]);
+    envia_pendentes(st, idx);
     pthread_mutex_unlock(&st->mut_estado);
 
     snprintf(texto, sizeof(texto), "[REGISTO] Estafeta '%s' ligado.", reg->dados.username);
