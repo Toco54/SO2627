@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
+#include <sys/stat.h>
 
 #include "protocolo.h"
 
@@ -104,6 +105,8 @@ typedef struct {
     pthread_cond_t cond_encerra;      // acorda threads em espera no encerramento
 } CentralState;
 
+typedef struct DadosRecetora DadosRecetora;
+
 // "Livro de registo" dos recursos criados/abertos pela central.
 // -1 / 0 = ainda não criado. Ao encerrar, liberta-se só o que
 // foi criado, pela ordem inversa da criação.
@@ -114,7 +117,19 @@ typedef struct {
     pid_t pid_tarifador;
     int sync_criada;      // 1 se os mutexes/cond foram inicializados
     CentralState *estado; // para destruir os mutexes/cond no fim
+    int central_pipe_criado;      // 1 se o CENTRAL_PIPE foi criado com mkfifo
+    int fd_central_pipe;          // descritor do CENTRAL_PIPE (-1 = fechado)
+    int recetora_criada;          // 1 se a thread recetora está a correr
+    pthread_t tid_recetora;
+    DadosRecetora *ptd_recetora;  // dados da thread recetora (flag continua)
 } DadosControlo;
+
+// Dados passados à thread recetora do CENTRAL_PIPE
+struct DadosRecetora {
+    int continua;               // 0 = a thread deve terminar
+    CentralState *estado;
+    DadosControlo *controlo;    // para chegar ao tarifador e ao CENTRAL_PIPE
+};
 
 int verifica_instancia_unica(void);
 int inicializa_estado(CentralState *estado);
@@ -133,5 +148,7 @@ int cria_pedido(CentralState *estado, int id, const char *origem, const char *de
                 float peso, float distancia_km, float valor_euros);
 void muda_estado_pedido(CentralState *estado, int i, int novo_estado);
 int conta_pedidos_por_atribuir(CentralState *estado);
+
+void *thread_recetora_pipe(void *arg);
 
 #endif

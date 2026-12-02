@@ -16,12 +16,41 @@ void zera_dados_controlo(DadosControlo *pdc) {
     pdc->pid_tarifador = -1;
     pdc->sync_criada = 0;
     pdc->estado = NULL;
+    pdc->central_pipe_criado = 0;
+    pdc->fd_central_pipe = -1;
+    pdc->recetora_criada = 0;
+    pdc->ptd_recetora = NULL;
 }
 
 
 // Liberta os recursos registados, pela ordem inversa da criação
 void liberta_recursos(DadosControlo *pdc) {
-    // 1. Fecha a escrita para o tarifador: ele recebe EOF no stdin e termina
+    // 1. Thread recetora: põe a flag continua a 0 e escreve uma mensagem
+    //    no CENTRAL_PIPE para desbloquear o read onde ela está parada
+    //    (estratégia do exemplo "Input com threads"); depois espera por ela
+    if (pdc->recetora_criada) {
+        Mensagem msg;
+
+        pdc->ptd_recetora->continua = 0;
+        memset(&msg, 0, sizeof(msg));
+        strncpy(msg.tipo, MSG_ENCERRA, TAM_TIPO - 1);
+        write_all(pdc->fd_central_pipe, &msg, sizeof(msg));
+        pthread_join(pdc->tid_recetora, NULL);
+        pdc->recetora_criada = 0;
+    }
+
+    // 2. Estafetas ligados: fecha os seus pipes (o estafeta recebe EOF
+    //    no c2e, percebe que a central terminou e sai)
+    if (pdc->sync_criada) {
+        int i;
+        pthread_mutex_lock(&pdc->estado->mut_estado);
+        for (i = 0; i < MAX_ESTAFETAS_LIMITE; i++)
+            if (pdc->estado->estafetas[i].ativo)
+                remove_estafeta(pdc->estado, i);
+        pthread_mutex_unlock(&pdc->estado->mut_estado);
+    }
+
+    // 3. Fecha a escrita para o tarifador: ele recebe EOF no stdin e termina
     if (pdc->pipe_c2t[1] != -1) {
         close(pdc->pipe_c2t[1]);
         pdc->pipe_c2t[1] = -1;
@@ -31,14 +60,14 @@ void liberta_recursos(DadosControlo *pdc) {
         pdc->pipe_c2t[0] = -1;
     }
 
-    // 2. Espera que o tarifador termine (sem deixar zombie)
+    // 4. Espera que o tarifador termine (sem deixar zombie)
     if (pdc->pid_tarifador > 0) {
         printf("A aguardar terminacao do tarifador (PID %d)...\n", pdc->pid_tarifador);
         waitpid(pdc->pid_tarifador, NULL, 0);
         pdc->pid_tarifador = -1;
     }
 
-    // 3. Fecha o pipe de onde lia as respostas
+    // 5. Fecha o pipe de onde lia as respostas
     if (pdc->pipe_t2c[0] != -1) {
         close(pdc->pipe_t2c[0]);
         pdc->pipe_t2c[0] = -1;
@@ -48,13 +77,23 @@ void liberta_recursos(DadosControlo *pdc) {
         pdc->pipe_t2c[1] = -1;
     }
 
-    // 4. Destrói os mutexes e a variável condicional
+    // 6. Fecha e apaga o CENTRAL_PIPE
+    if (pdc->fd_central_pipe != -1) {
+        close(pdc->fd_central_pipe);
+        pdc->fd_central_pipe = -1;
+    }
+    if (pdc->central_pipe_criado) {
+        unlink(pdc->estado->central_pipe);
+        pdc->central_pipe_criado = 0;
+    }
+
+    // 7. Destrói os mutexes e a variável condicional
     if (pdc->sync_criada) {
         destroi_sincronizacao(pdc->estado);
         pdc->sync_criada = 0;
     }
 
-    // 5. Apaga o lock (instância única)
+    // 8. Apaga o lock (instância única)
     if (pdc->lock_criado != -1) {
         unlink(LOCK_FILE);
         pdc->lock_criado = -1;
@@ -374,9 +413,258 @@ int tarifa_pedido(DadosControlo *pdc, CentralState *estado,
 }
 
 
+// ============================================================
+// THREAD RECETORA DO CENTRAL_PIPE (Issue #6)
+// ============================================================
+
+// Escreve uma linha no terminal do administrador sem se misturar com
+// outras threads, e volta a mostrar o prompt da consola.
+// Pode ser chamada com o mut_estado adquirido (estado -> stdout).
+void escreve_log(CentralState *estado, const char *texto) {
+    pthread_mutex_lock(&estado->mut_stdout);
+    printf("\n%s\nCentral > ", texto);
+    fflush(stdout);
+    pthread_mutex_unlock(&estado->mut_stdout);
+}
+
+
+// Envia o anúncio de um pedido a um estafeta.
+// Assume que quem chama já tem o mut_estado.
+void envia_anuncio(EstafetaInfo *e, PedidoInfo *p) {
+    MsgAnuncioPedido anuncio;
+
+    memset(&anuncio, 0, sizeof(anuncio));
+    strncpy(anuncio.tipo, MSG_ANUNCIO, TAM_TIPO - 1);
+    anuncio.id_pedido = p->id;
+    strncpy(anuncio.origem, p->origem, MAX_LOCAL - 1);
+    strncpy(anuncio.destino, p->destino, MAX_LOCAL - 1);
+    anuncio.peso = p->peso;
+    anuncio.valor_euros = p->valor_euros;
+    anuncio.tempo_restante = p->tempo_restante;
+
+    // Se falhar (estafeta desapareceu), é tratado na deteção de estafetas (Issue #8)
+    write_all(e->fd_c2e, &anuncio, sizeof(anuncio));
+}
+
+
+// Mensagem "pedido" vinda de um gerador
+void trata_pedido_gerador(DadosRecetora *ptd, Mensagem *msg) {
+    CentralState *st = ptd->estado;
+    char texto[512], erro[256], origem[64], destino[64], peso_str[32];
+    int id, i, idx;
+    float peso, distancia_km, valor_euros;
+
+    // Corpo: "<id> <origem> <destino> <peso>"
+    msg->corpo[TAM_CORPO - 1] = '\0';
+    if (sscanf(msg->corpo, "%d %63s %63s %f", &id, origem, destino, &peso) != 4 ||
+        id <= 0 || peso <= 0.0f ||
+        strlen(origem) > MAX_LOCAL - 1 || strlen(destino) > MAX_LOCAL - 1) {
+        snprintf(texto, sizeof(texto), "[PEDIDO] Mensagem invalida descartada: '%s'", msg->corpo);
+        escreve_log(st, texto);
+        return;
+    }
+
+    // 1. Há espaço? O id é novo?
+    pthread_mutex_lock(&st->mut_estado);
+    if (st->num_pedidos_por_atribuir >= MAX_PEDIDOS_ESPERA) {
+        pthread_mutex_unlock(&st->mut_estado);
+        snprintf(texto, sizeof(texto),
+                 "[PEDIDO] #%d descartado: ja existem %d pedidos por atribuir.", id, MAX_PEDIDOS_ESPERA);
+        escreve_log(st, texto);
+        return;
+    }
+    if (procura_pedido(st, id) != -1) {
+        pthread_mutex_unlock(&st->mut_estado);
+        snprintf(texto, sizeof(texto), "[PEDIDO] #%d descartado: ja existe um pedido com esse id.", id);
+        escreve_log(st, texto);
+        return;
+    }
+    pthread_mutex_unlock(&st->mut_estado);
+
+    // 2. Tarifa, SEM o mut_estado (a tarifa_pedido adquire o mut_tarifador)
+    snprintf(peso_str, sizeof(peso_str), "%.2f", peso);
+    if (tarifa_pedido(ptd->controlo, st, origem, destino, peso_str,
+                      &distancia_km, &valor_euros, erro, sizeof(erro)) == -1) {
+        snprintf(texto, sizeof(texto), "[PEDIDO] #%d descartado: %s", id, erro);
+        escreve_log(st, texto);
+        return;
+    }
+
+    // 3. Insere o pedido e anuncia-o aos estafetas livres
+    pthread_mutex_lock(&st->mut_estado);
+    idx = cria_pedido(st, id, origem, destino, peso, distancia_km, valor_euros);
+    if (idx == -1) {
+        // a fila encheu entretanto
+        pthread_mutex_unlock(&st->mut_estado);
+        snprintf(texto, sizeof(texto),
+                 "[PEDIDO] #%d descartado: ja existem %d pedidos por atribuir.", id, MAX_PEDIDOS_ESPERA);
+        escreve_log(st, texto);
+        return;
+    }
+    st->stats.recebidos++;
+
+    for (i = 0; i < MAX_ESTAFETAS_LIMITE; i++) {
+        EstafetaInfo *e = &st->estafetas[i];
+        if (e->ativo && e->estado == ESTADO_LIVRE && e->fd_c2e != -1)
+            envia_anuncio(e, &st->pedidos[idx]);
+    }
+    pthread_mutex_unlock(&st->mut_estado);
+
+    snprintf(texto, sizeof(texto),
+             "[PEDIDO] #%d recebido: %s -> %s | %.1f kg | %.1f km | %.2f euros (anunciado)",
+             id, origem, destino, peso, distancia_km, valor_euros);
+    escreve_log(st, texto);
+}
+
+
+// Mensagem "RegistoEst" vinda de um estafeta
+void trata_registo_estafeta(DadosRecetora *ptd, MsgRegistoEstafeta *reg) {
+    CentralState *st = ptd->estado;
+    MsgRespostaRegisto resp;
+    char texto[256];
+    int fd_c2e, fd_e2c, idx, i;
+    long fflags;
+
+    reg->dados.username[MAX_USERNAME - 1] = '\0';
+    reg->dados.pipe_c2e[MAX_PIPE_NAME - 1] = '\0';
+    reg->dados.pipe_e2c[MAX_PIPE_NAME - 1] = '\0';
+
+    // 1. Abre o pipe de resposta. O_NONBLOCK: se o estafeta já não
+    //    estiver lá a ler, o open falha em vez de ficar bloqueado.
+    fd_c2e = open(reg->dados.pipe_c2e, O_WRONLY | O_NONBLOCK);
+    if (fd_c2e == -1) {
+        snprintf(texto, sizeof(texto), "[REGISTO] '%s': nao foi possivel abrir o pipe de resposta.",
+                 reg->dados.username);
+        escreve_log(st, texto);
+        return;
+    }
+    // Volta ao modo bloqueante (como no exemplo do dicionário)
+    fflags = fcntl(fd_c2e, F_GETFL);
+    fflags ^= O_NONBLOCK;
+    fcntl(fd_c2e, F_SETFL, fflags);
+
+    memset(&resp, 0, sizeof(resp));
+    strcpy(resp.tipo, MSG_RESP_REGISTO);   // cabe: 11 caracteres + '\0'
+
+    // 2. Valida e reserva o lugar
+    pthread_mutex_lock(&st->mut_estado);
+    if (procura_estafeta(st, reg->dados.username) != -1) {
+        pthread_mutex_unlock(&st->mut_estado);
+        resp.aceite = 0;
+        strncpy(resp.motivo, "username ja esta em uso", sizeof(resp.motivo) - 1);
+    } else {
+        idx = adiciona_estafeta(st, reg->dados.username, reg->dados.pipe_c2e, reg->dados.pipe_e2c);
+        if (idx == -1) {
+            pthread_mutex_unlock(&st->mut_estado);
+            resp.aceite = 0;
+            strncpy(resp.motivo, "lotacao maxima de estafetas atingida", sizeof(resp.motivo) - 1);
+        } else {
+            st->estafetas[idx].fd_c2e = fd_c2e;
+            pthread_mutex_unlock(&st->mut_estado);
+            resp.aceite = 1;
+        }
+    }
+
+    // 3. Recusado: responde e fecha
+    if (resp.aceite == 0) {
+        write_all(fd_c2e, &resp, sizeof(resp));
+        close(fd_c2e);
+        snprintf(texto, sizeof(texto), "[REGISTO] '%s' recusado: %s", reg->dados.username, resp.motivo);
+        escreve_log(st, texto);
+        return;
+    }
+
+    // 4. Aceite: responde, e só depois abre o e2c para leitura
+    //    (o estafeta abre-o para escrita quando recebe o "aceite";
+    //    os dois open encontram-se e desbloqueiam)
+    if (write_all(fd_c2e, &resp, sizeof(resp)) != sizeof(resp)) {
+        pthread_mutex_lock(&st->mut_estado);
+        remove_estafeta(st, idx);
+        pthread_mutex_unlock(&st->mut_estado);
+        snprintf(texto, sizeof(texto), "[REGISTO] '%s': o estafeta desapareceu durante o registo.",
+                 reg->dados.username);
+        escreve_log(st, texto);
+        return;
+    }
+
+    fd_e2c = open(reg->dados.pipe_e2c, O_RDONLY);
+    if (fd_e2c == -1) {
+        pthread_mutex_lock(&st->mut_estado);
+        remove_estafeta(st, idx);
+        pthread_mutex_unlock(&st->mut_estado);
+        snprintf(texto, sizeof(texto), "[REGISTO] '%s': nao foi possivel abrir o pipe do estafeta.",
+                 reg->dados.username);
+        escreve_log(st, texto);
+        return;
+    }
+
+    // 5. Completa o registo e envia-lhe os pedidos que ainda estão por atribuir
+    pthread_mutex_lock(&st->mut_estado);
+    st->estafetas[idx].fd_e2c = fd_e2c;
+    st->estafetas[idx].ultima_atividade = time(NULL);
+
+    // A thread dedicada deste estafeta é lançada na Issue #7
+
+    for (i = 0; i < MAX_TOTAL_PEDIDOS; i++)
+        if (st->pedidos[i].estado == PEDIDO_POR_ATRIBUIR && st->pedidos[i].tempo_restante > 0)
+            envia_anuncio(&st->estafetas[idx], &st->pedidos[i]);
+    pthread_mutex_unlock(&st->mut_estado);
+
+    snprintf(texto, sizeof(texto), "[REGISTO] Estafeta '%s' ligado.", reg->dados.username);
+    escreve_log(st, texto);
+}
+
+
+// Lê continuamente o CENTRAL_PIPE: primeiro os 12 bytes do tipo,
+// depois o resto da mensagem correspondente
+void *thread_recetora_pipe(void *arg) {
+    DadosRecetora *ptd = (DadosRecetora *) arg;
+    int fd = ptd->controlo->fd_central_pipe;
+    char tipo[TAM_TIPO];
+    int res;
+
+    while (ptd->continua) {
+        res = read_all(fd, tipo, TAM_TIPO);
+
+        if (ptd->continua == 0)
+            break;              // pedido de encerramento (mensagem de desbloqueio)
+
+        if (res == -1 && errno == EINTR)
+            continue;           // interrompido por um sinal
+
+        if (res != TAM_TIPO)
+            break;              // pipe fechado ou erro
+
+        tipo[TAM_TIPO - 1] = '\0';
+
+        if (strcmp(tipo, MSG_PEDIDO) == 0) {
+            Mensagem msg;
+            memcpy(msg.tipo, tipo, TAM_TIPO);
+            if (read_all(fd, msg.corpo, TAM_CORPO) != TAM_CORPO)
+                break;
+            trata_pedido_gerador(ptd, &msg);
+        }
+        else if (strcmp(tipo, MSG_REGISTO_EST) == 0) {
+            MsgRegistoEstafeta reg;
+            memcpy(reg.tipo, tipo, TAM_TIPO);
+            if (read_all(fd, &reg.dados, sizeof(reg.dados)) != sizeof(reg.dados))
+                break;
+            trata_registo_estafeta(ptd, &reg);
+        }
+        else {
+            char texto[64];
+            snprintf(texto, sizeof(texto), "[PIPE] Tipo de mensagem desconhecido: '%s'", tipo);
+            escreve_log(ptd->estado, texto);
+        }
+    }
+    return NULL;
+}
+
+
 int main(int argc, char *argv[]) {
     DadosControlo controlo;
     CentralState estado_central;
+    DadosRecetora dados_recetora;
     int opt;
 
     zera_dados_controlo(&controlo);
@@ -423,6 +711,20 @@ int main(int argc, char *argv[]) {
         erro_e_encerra(&controlo, "Falha ao inicializar os mutexes");
     controlo.sync_criada = 1;
     controlo.estado = &estado_central;
+
+    // 6. CENTRAL_PIPE: cria e abre em leitura E escrita, para que o read
+    //    fique bloqueado (em vez de dar EOF) quando não há geradores nem estafetas
+    if (mkfifo(estado_central.central_pipe, 0666) == -1) {
+        if (errno == EEXIST)
+            erro_e_encerra(&controlo, "O CENTRAL_PIPE ja existe (execucao anterior terminou mal?). "
+                                      "Apague-o com rm e volte a tentar.");
+        erro_e_encerra(&controlo, "Falha ao criar o CENTRAL_PIPE (caminho invalido?)");
+    }
+    controlo.central_pipe_criado = 1;
+
+    controlo.fd_central_pipe = open(estado_central.central_pipe, O_RDWR);
+    if (controlo.fd_central_pipe == -1)
+        erro_e_encerra(&controlo, "Falha ao abrir o CENTRAL_PIPE");
 
     // ==========================================
     // PIPES ANÓNIMOS
@@ -475,6 +777,18 @@ int main(int argc, char *argv[]) {
     controlo.pipe_t2c[1] = -1;
 
     printf("DEBUG: Tarifador arrancou com PID %d.\n", controlo.pid_tarifador);
+
+    // ==========================================
+    // THREAD RECETORA DO CENTRAL_PIPE
+    // ==========================================
+    dados_recetora.continua = 1;
+    dados_recetora.estado = &estado_central;
+    dados_recetora.controlo = &controlo;
+    controlo.ptd_recetora = &dados_recetora;
+
+    if (pthread_create(&controlo.tid_recetora, NULL, thread_recetora_pipe, &dados_recetora) != 0)
+        erro_e_encerra(&controlo, "Falha ao criar a thread recetora");
+    controlo.recetora_criada = 1;
 
     printf("--- CONFIGURACOES DA CENTRAL ---\n");
     printf("Max Estafetas: %d\n", estado_central.max_estafetas);

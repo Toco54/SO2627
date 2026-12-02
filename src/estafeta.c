@@ -164,7 +164,7 @@ int trata_mensagem_central(EstafetaState *e, CacheAnuncios *c) {
     if (res != TAM_TIPO) {
         // EOF (0) ou erro: todos os escritores fecharam o pipe
         // -> a central terminou (inclusive com kill -9)
-        printf("\nLigacao a central perdida. A terminar...\n");
+        printf("\nLigacao da central perdida. A terminar...\n");
         return 1;
     }
 
@@ -173,7 +173,7 @@ int trata_mensagem_central(EstafetaState *e, CacheAnuncios *c) {
         memcpy(anuncio.tipo, tipo, TAM_TIPO);
         if (read_all(e->fd_c2e, (char *) &anuncio + TAM_TIPO,
                      sizeof(anuncio) - TAM_TIPO) != (int) (sizeof(anuncio) - TAM_TIPO)) {
-            printf("\nLigacao a central perdida. A terminar...\n");
+            printf("\nLigacao da central perdida. A terminar...\n");
             return 1;
         }
 
@@ -192,7 +192,7 @@ int trata_mensagem_central(EstafetaState *e, CacheAnuncios *c) {
         memcpy(resp.tipo, tipo, TAM_TIPO);
         if (read_all(e->fd_c2e, (char *) &resp + TAM_TIPO,
                      sizeof(resp) - TAM_TIPO) != (int) (sizeof(resp) - TAM_TIPO)) {
-            printf("\nLigacao a central perdida. A terminar...\n");
+            printf("\nLigacao da central perdida. A terminar...\n");
             return 1;
         }
 
@@ -273,7 +273,7 @@ int trata_comando(EstafetaState *e, CacheAnuncios *c) {
             } else {
                 c->id_pendente = (int) id;
                 if (envia_acao(e, MSG_ACEITA, (int) id) == -1) {
-                    printf("Ligacao a central perdida. A terminar...\n");
+                    printf("Ligacao da central perdida. A terminar...\n");
                     return 1;
                 }
                 printf("Pedido de aceitacao do #%ld enviado. A aguardar resposta...\n", id);
@@ -287,7 +287,7 @@ int trata_comando(EstafetaState *e, CacheAnuncios *c) {
             printf("ERRO: Nao tem nenhuma entrega em curso.\n");
         } else {
             if (envia_acao(e, MSG_ENTREGUE, e->entrega_atual.id_pedido) == -1) {
-                printf("Ligacao a central perdida. A terminar...\n");
+                printf("Ligacao da central perdida. A terminar...\n");
                 return 1;
             }
             e->ganhos_totais += e->entrega_atual.valor_euros;
@@ -541,7 +541,7 @@ int main(int argc, char *argv[]) {
         // atividade (assim a central recebe-o mesmo com muitos anúncios)
         if (sair == 0 && time(NULL) - ultimo_ping >= INTERVALO_PING) {
             if (envia_acao(&estado, MSG_PING, -1) == -1) {
-                printf("\nLigacao a central perdida. A terminar...\n");
+                printf("\nLigacao da central perdida. A terminar...\n");
                 sair = 1;
             }
             ultimo_ping = time(NULL);
