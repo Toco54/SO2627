@@ -8,12 +8,27 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/select.h>
+#include <time.h>
 #include "estafeta.h"
 #include "utils.h"
 
 // Flag mudada pelo handler do SIGINT/SIGTERM. É global porque o
 // handler não recebe argumentos.
 volatile sig_atomic_t terminar_estafeta = 0;
+
+// Intervalo (segundos) entre sinais de vida (Ping) enviados à central
+#define INTERVALO_PING 3
+
+// Cache dos últimos anúncios recebidos: quando o colaborador faz
+// "aceita <id>", os dados do pedido vêm daqui
+#define MAX_CACHE MAX_PEDIDOS_ESPERA
+
+typedef struct {
+    MsgAnuncioPedido anuncios[MAX_CACHE];
+    int total;          // quantos lugares já estão ocupados (até MAX_CACHE)
+    int proximo;        // posição onde entra o próximo anúncio (circular)
+    int id_pendente;    // pedido aceite à espera de resposta (-1 = nenhum)
+} CacheAnuncios;
 
 
 // Handler do SIGINT e do SIGTERM: só muda a flag
@@ -27,7 +42,7 @@ void trata_sinal(int s) {
 int configura_sinais(void) {
     struct sigaction sa;
 
-    // SIGINT e SIGTERM: sem SA_RESTART, para que o select/open/pause
+    // SIGINT e SIGTERM: sem SA_RESTART, para que o select/open
     // bloqueado seja interrompido e o programa veja a flag
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = trata_sinal;
@@ -86,6 +101,240 @@ void erro_e_encerra(EstafetaState *e, const char *msg) {
     fprintf(stderr, "ERRO: %s\n", msg);
     liberta_recursos(e);
     exit(EXIT_FAILURE);
+}
+
+
+// ============================================================
+// FUNÇÕES DO CICLO PRINCIPAL (Issue #4)
+// ============================================================
+
+void mostra_prompt(void) {
+    printf("> ");
+    fflush(stdout);
+}
+
+
+// Envia uma MsgAcaoEstafeta à central pelo pipe e2c.
+// Devolve 0 se correu bem, -1 se falhou (ex.: EPIPE = central morreu)
+int envia_acao(EstafetaState *e, const char *tipo, int id_pedido) {
+    MsgAcaoEstafeta acao;
+
+    memset(&acao, 0, sizeof(acao));
+    strncpy(acao.tipo, tipo, TAM_TIPO - 1);
+    strncpy(acao.username, e->username, MAX_USERNAME - 1);
+    acao.id_pedido = id_pedido;
+
+    if (write_all(e->fd_e2c, &acao, sizeof(acao)) != sizeof(acao))
+        return -1;
+    return 0;
+}
+
+
+void guarda_na_cache(CacheAnuncios *c, MsgAnuncioPedido *a) {
+    c->anuncios[c->proximo] = *a;
+    c->proximo = (c->proximo + 1) % MAX_CACHE;
+    if (c->total < MAX_CACHE)
+        c->total++;
+}
+
+
+// Devolve o anúncio com esse id, ou NULL se não estiver na cache
+MsgAnuncioPedido *procura_na_cache(CacheAnuncios *c, int id) {
+    int i;
+    for (i = 0; i < c->total; i++)
+        if (c->anuncios[i].id_pedido == id)
+            return &c->anuncios[i];
+    return NULL;
+}
+
+
+// Lê e trata uma mensagem do pipe c2e.
+// Primeiro lê os 12 bytes do tipo e, conforme o tipo, lê o resto
+// da estrutura para a posição a seguir ao tipo.
+// Devolve 0 para continuar, 1 para terminar o estafeta.
+int trata_mensagem_central(EstafetaState *e, CacheAnuncios *c) {
+    char tipo[TAM_TIPO];
+    int res;
+
+    res = read_all(e->fd_c2e, tipo, TAM_TIPO);
+
+    if (res == -1 && errno == EINTR)
+        return 0;   // interrompido por sinal: o ciclo vê a flag
+
+    if (res != TAM_TIPO) {
+        // EOF (0) ou erro: todos os escritores fecharam o pipe
+        // -> a central terminou (inclusive com kill -9)
+        printf("\nLigacao a central perdida. A terminar...\n");
+        return 1;
+    }
+
+    if (strcmp(tipo, MSG_ANUNCIO) == 0) {
+        MsgAnuncioPedido anuncio;
+        memcpy(anuncio.tipo, tipo, TAM_TIPO);
+        if (read_all(e->fd_c2e, (char *) &anuncio + TAM_TIPO,
+                     sizeof(anuncio) - TAM_TIPO) != (int) (sizeof(anuncio) - TAM_TIPO)) {
+            printf("\nLigacao a central perdida. A terminar...\n");
+            return 1;
+        }
+
+        guarda_na_cache(c, &anuncio);
+
+        // Só mostra anúncios a quem está livre
+        if (e->estado == ESTADO_LIVRE) {
+            printf("\n[NOVO PEDIDO] #%d: %s -> %s | %.1f kg | %.2f euros | aceitar em %d s\n",
+                   anuncio.id_pedido, anuncio.origem, anuncio.destino,
+                   anuncio.peso, anuncio.valor_euros, anuncio.tempo_restante);
+            mostra_prompt();
+        }
+    }
+    else if (strcmp(tipo, MSG_RESP_ACEITA) == 0 || strcmp(tipo, MSG_ENCERRA) == 0) {
+        MsgRespostaCentral resp;
+        memcpy(resp.tipo, tipo, TAM_TIPO);
+        if (read_all(e->fd_c2e, (char *) &resp + TAM_TIPO,
+                     sizeof(resp) - TAM_TIPO) != (int) (sizeof(resp) - TAM_TIPO)) {
+            printf("\nLigacao a central perdida. A terminar...\n");
+            return 1;
+        }
+
+        if (strcmp(tipo, MSG_ENCERRA) == 0) {
+            printf("\nA central encerrou: %s\n", resp.mensagem);
+            return 1;
+        }
+
+        // Resposta a um "aceita"
+        if (resp.sucesso == 1) {
+            MsgAnuncioPedido *a = procura_na_cache(c, c->id_pendente);
+
+            memset(&e->entrega_atual, 0, sizeof(EntregaAtual));
+            e->entrega_atual.id_pedido = c->id_pendente;
+            if (a != NULL) {
+                strcpy(e->entrega_atual.origem, a->origem);
+                strcpy(e->entrega_atual.destino, a->destino);
+                e->entrega_atual.peso = a->peso;
+                e->entrega_atual.valor_euros = a->valor_euros;
+            }
+            e->estado = ESTADO_OCUPADO;
+            printf("\nPedido #%d atribuido! Boa entrega.\n", c->id_pendente);
+        } else {
+            printf("\nPedido #%d nao atribuido: %s\n", c->id_pendente, resp.mensagem);
+        }
+        c->id_pendente = -1;
+        mostra_prompt();
+    }
+    else {
+        printf("\nMensagem desconhecida da central: '%s'\n", tipo);
+        mostra_prompt();
+    }
+
+    return 0;
+}
+
+
+// Lê e executa um comando do colaborador.
+// Devolve 0 para continuar, 1 para terminar o estafeta.
+int trata_comando(EstafetaState *e, CacheAnuncios *c) {
+    char linha[256];
+    char *comando, *arg, *extra;
+
+    if (fgets(linha, sizeof(linha), stdin) == NULL) {
+        // EOF (Ctrl+D) ou interrompido por sinal
+        if (terminar_estafeta)
+            return 0;
+        printf("\nFim do input. A sair...\n");
+        envia_acao(e, MSG_SAI, (e->estado == ESTADO_OCUPADO) ? e->entrega_atual.id_pedido : -1);
+        return 1;
+    }
+
+    linha[strcspn(linha, "\n")] = '\0';
+
+    comando = strtok(linha, " ");
+    if (comando == NULL) {
+        mostra_prompt();
+        return 0;
+    }
+    arg = strtok(NULL, " ");
+    extra = strtok(NULL, " ");
+
+    if (strcmp(comando, "aceita") == 0) {
+        char *endptr;
+        long id;
+
+        if (arg == NULL || extra != NULL) {
+            printf("ERRO: Uso: aceita <id>\n");
+        } else {
+            id = strtol(arg, &endptr, 10);
+            if (*endptr != '\0' || id <= 0) {
+                printf("ERRO: O id tem de ser um inteiro positivo.\n");
+            } else if (e->estado == ESTADO_OCUPADO) {
+                printf("ERRO: Ja tem uma entrega em curso (#%d). Termine-a primeiro.\n",
+                       e->entrega_atual.id_pedido);
+            } else if (c->id_pendente != -1) {
+                printf("ERRO: Aguarde a resposta ao pedido #%d.\n", c->id_pendente);
+            } else {
+                c->id_pendente = (int) id;
+                if (envia_acao(e, MSG_ACEITA, (int) id) == -1) {
+                    printf("Ligacao a central perdida. A terminar...\n");
+                    return 1;
+                }
+                printf("Pedido de aceitacao do #%ld enviado. A aguardar resposta...\n", id);
+            }
+        }
+    }
+    else if (strcmp(comando, "entregue") == 0) {
+        if (arg != NULL) {
+            printf("ERRO: O comando 'entregue' nao aceita parametros.\n");
+        } else if (e->estado != ESTADO_OCUPADO) {
+            printf("ERRO: Nao tem nenhuma entrega em curso.\n");
+        } else {
+            if (envia_acao(e, MSG_ENTREGUE, e->entrega_atual.id_pedido) == -1) {
+                printf("Ligacao a central perdida. A terminar...\n");
+                return 1;
+            }
+            e->ganhos_totais += e->entrega_atual.valor_euros;
+            e->entregas_concluidas++;
+            e->estado = ESTADO_LIVRE;
+            printf("Entrega #%d concluida. Ganhou %.2f euros.\n",
+                   e->entrega_atual.id_pedido, e->entrega_atual.valor_euros);
+        }
+    }
+    else if (strcmp(comando, "estado") == 0) {
+        if (arg != NULL) {
+            printf("ERRO: O comando 'estado' nao aceita parametros.\n");
+        } else if (e->estado == ESTADO_LIVRE) {
+            printf("Estado: LIVRE\n");
+        } else {
+            printf("Estado: OCUPADO - pedido #%d: %s -> %s | %.1f kg | %.2f euros\n",
+                   e->entrega_atual.id_pedido, e->entrega_atual.origem,
+                   e->entrega_atual.destino, e->entrega_atual.peso,
+                   e->entrega_atual.valor_euros);
+        }
+    }
+    else if (strcmp(comando, "ganhos") == 0) {
+        if (arg != NULL) {
+            printf("ERRO: O comando 'ganhos' nao aceita parametros.\n");
+        } else {
+            printf("Entregas concluidas: %d | Ganhos totais: %.2f euros\n",
+                   e->entregas_concluidas, e->ganhos_totais);
+        }
+    }
+    else if (strcmp(comando, "sai") == 0) {
+        if (arg != NULL) {
+            printf("ERRO: O comando 'sai' nao aceita parametros.\n");
+        } else {
+            int id = (e->estado == ESTADO_OCUPADO) ? e->entrega_atual.id_pedido : -1;
+            envia_acao(e, MSG_SAI, id);   // se falhar, sai na mesma
+            if (id != -1)
+                printf("A central foi avisada de que a entrega #%d nao sera concluida.\n", id);
+            printf("A sair...\n");
+            return 1;
+        }
+    }
+    else {
+        printf("ERRO: Comando desconhecido '%s'\n", comando);
+    }
+
+    mostra_prompt();
+    return 0;
 }
 
 
@@ -250,13 +499,61 @@ int main(int argc, char *argv[]) {
     printf("Ligado a central como '%s'. Pronto para receber pedidos.\n", estado.username);
 
     // ==========================================
-    // CICLO PRINCIPAL -> Issue #4
-    // Por agora o estafeta fica só à espera de SIGINT/SIGTERM.
+    // 5. CICLO PRINCIPAL (Issue #4)
+    // select sobre o teclado (stdin) e o pipe c2e, com timeout,
+    // para atender os dois sem espera ativa
     // ==========================================
-    while (terminar_estafeta == 0)
-        pause();
+    CacheAnuncios cache;
+    time_t ultimo_ping = time(NULL);
+    int sair = 0;
 
-    printf("\nA sair...\n");
+    memset(&cache, 0, sizeof(cache));
+    cache.id_pendente = -1;
+
+    printf("Comandos: aceita <id> | entregue | estado | ganhos | sai\n");
+    mostra_prompt();
+
+    while (sair == 0 && terminar_estafeta == 0) {
+        FD_ZERO(&fds);
+        FD_SET(STDIN_FILENO, &fds);
+        FD_SET(estado.fd_c2e, &fds);
+        tempo.tv_sec = INTERVALO_PING;
+        tempo.tv_usec = 0;
+
+        res = select(estado.fd_c2e + 1, &fds, NULL, NULL, &tempo);
+
+        if (res == -1) {
+            if (errno == EINTR)
+                continue;           // sinal: o while vê a flag
+            perror("ERRO no select");
+            break;
+        }
+
+        if (res > 0) {
+            if (FD_ISSET(estado.fd_c2e, &fds))
+                sair = trata_mensagem_central(&estado, &cache);
+
+            if (sair == 0 && FD_ISSET(STDIN_FILENO, &fds))
+                sair = trata_comando(&estado, &cache);
+        }
+
+        // Sinal de vida: a cada INTERVALO_PING segundos, haja ou não
+        // atividade (assim a central recebe-o mesmo com muitos anúncios)
+        if (sair == 0 && time(NULL) - ultimo_ping >= INTERVALO_PING) {
+            if (envia_acao(&estado, MSG_PING, -1) == -1) {
+                printf("\nLigacao a central perdida. A terminar...\n");
+                sair = 1;
+            }
+            ultimo_ping = time(NULL);
+        }
+    }
+
+    if (terminar_estafeta)
+        printf("\nSinal recebido. A sair...\n");
+
+    // ==========================================
+    // 6. ENCERRAMENTO
+    // ==========================================
     liberta_recursos(&estado);
-    return 0;
+    exit(EXIT_SUCCESS);
 }
