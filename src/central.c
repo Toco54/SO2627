@@ -50,18 +50,30 @@ void liberta_recursos(DadosControlo *pdc) {
         pdc->recetora_criada = 0;
     }
 
-    // 2. Estafetas ligados
+
+// 2. Estafetas ligados
     if (pdc->sync_criada) {
         CentralState *st = pdc->estado;
+        MsgRespostaCentral msg_enc;
         int i;
 
-        // 2a. Pede às threads dos estafetas para terminar: continua = 0 e
-        //     uma mensagem no e2c para desbloquear o read (como na recetora)
+        memset(&msg_enc, 0, sizeof(msg_enc));
+        strncpy(msg_enc.tipo, MSG_ENCERRA, TAM_TIPO - 1);
+        msg_enc.sucesso = 1;
+        strncpy(msg_enc.mensagem, "Central encerrada pelo administrador",
+                sizeof(msg_enc.mensagem) - 1);
+
+        // 2a. Avisa todos os estafetas ligados (MSG_ENCERRA) e pede às
+        //     threads dedicadas para terminar: continua = 0 e desbloqueia o read
         pthread_mutex_lock(&st->mut_estado);
         for (i = 0; i < MAX_ESTAFETAS_LIMITE; i++) {
-            if (st->threads_estafeta[i].criada && st->estafetas[i].ativo) {
-                st->threads_estafeta[i].continua = 0;
-                desbloqueia_thread_estafeta(&st->estafetas[i]);
+            if (st->estafetas[i].ativo) {
+                if (st->estafetas[i].fd_c2e != -1)
+                    write_all(st->estafetas[i].fd_c2e, &msg_enc, sizeof(msg_enc));
+                if (st->threads_estafeta[i].criada) {
+                    st->threads_estafeta[i].continua = 0;
+                    desbloqueia_thread_estafeta(&st->estafetas[i]);
+                }
             }
         }
         pthread_mutex_unlock(&st->mut_estado);
@@ -1187,7 +1199,7 @@ int main(int argc, char *argv[]) {
     // só vez com o mut_stdout (para não se misturar com outras threads).
     // ==========================================
     char linha[256];
-    char resposta[512];
+    char resposta[4096];
     char *comando;
 
     printf("\n--- Consola de Administracao Pronta ---\n");
@@ -1238,6 +1250,118 @@ int main(int argc, char *argv[]) {
                 pthread_mutex_unlock(&estado_central.mut_estado);
             }
         }
+        else if (strcmp(comando, "estafetas") == 0) {
+            if (strtok(NULL, " ") != NULL) {
+                snprintf(resposta, sizeof(resposta),
+                         "ERRO: O comando 'estafetas' nao aceita parametros.\n");
+            } else {
+                int pos = 0, encontrados = 0;
+
+                pthread_mutex_lock(&estado_central.mut_estado);
+                pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                "\n--- ESTAFETAS LIGADOS (%d/%d) ---\n",
+                                estado_central.num_estafetas_ativos,
+                                estado_central.max_estafetas);
+
+                for (int i = 0; i < MAX_ESTAFETAS_LIMITE; i++) {
+                    EstafetaInfo *e = &estado_central.estafetas[i];
+                    if (e->ativo) {
+                        encontrados++;
+                        if (e->estado == ESTADO_OCUPADO) {
+                            pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                            "- %-15s | OCUPADO (pedido #%d) | Entregas: %d | Ganho: %.2f euros\n",
+                                            e->username, e->id_pedido_atual,
+                                            e->entregas_concluidas, e->total_ganho);
+                        } else {
+                            pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                            "- %-15s | LIVRE                 | Entregas: %d | Ganho: %.2f euros\n",
+                                            e->username, e->entregas_concluidas, e->total_ganho);
+                        }
+                    }
+                }
+                if (encontrados == 0) {
+                    pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                    "Nenhum estafeta ligado de momento.\n");
+                }
+                snprintf(resposta + pos, sizeof(resposta) - pos,
+                         "----------------------------------\n");
+                pthread_mutex_unlock(&estado_central.mut_estado);
+            }
+        }
+        else if (strcmp(comando, "pedidos") == 0) {
+            if (strtok(NULL, " ") != NULL) {
+                snprintf(resposta, sizeof(resposta),
+                         "ERRO: O comando 'pedidos' nao aceita parametros.\n");
+            } else {
+                int pos = 0, cont_disp = 0, cont_curso = 0;
+
+                pthread_mutex_lock(&estado_central.mut_estado);
+                pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                "\n--- PEDIDOS POR ATRIBUIR (%d/%d) ---\n",
+                                estado_central.num_pedidos_por_atribuir,
+                                MAX_PEDIDOS_ESPERA);
+
+                for (int i = 0; i < MAX_TOTAL_PEDIDOS; i++) {
+                    PedidoInfo *p = &estado_central.pedidos[i];
+                    if (p->estado == PEDIDO_POR_ATRIBUIR) {
+                        cont_disp++;
+                        pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                        "#%-5d | %s -> %s | %.1f kg | %.2f euros | expira em %d s\n",
+                                        p->id, p->origem, p->destino,
+                                        p->peso, p->valor_euros, p->tempo_restante);
+                    }
+                }
+                if (cont_disp == 0) {
+                    pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                    "Nenhum pedido por atribuir.\n");
+                }
+
+                pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                "\n--- PEDIDOS EM CURSO ---\n");
+                for (int i = 0; i < MAX_TOTAL_PEDIDOS; i++) {
+                    PedidoInfo *p = &estado_central.pedidos[i];
+                    if (p->estado == PEDIDO_EM_CURSO) {
+                        cont_curso++;
+                        pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                        "#%-5d | %s -> %s | %.2f euros | Estafeta: %s\n",
+                                        p->id, p->origem, p->destino,
+                                        p->valor_euros, p->estafeta_username);
+                    }
+                }
+                if (cont_curso == 0) {
+                    pos += snprintf(resposta + pos, sizeof(resposta) - pos,
+                                    "Nenhum pedido em curso.\n");
+                }
+                snprintf(resposta + pos, sizeof(resposta) - pos,
+                         "------------------------\n");
+                pthread_mutex_unlock(&estado_central.mut_estado);
+            }
+        }
+        else if (strcmp(comando, "prazo") == 0) {
+            char *arg = strtok(NULL, " ");
+            char *extra = strtok(NULL, " ");
+
+            if (arg == NULL || extra != NULL) {
+                snprintf(resposta, sizeof(resposta),
+                         "ERRO: Formato incorreto. Uso: prazo <segundos>\n");
+            } else {
+                char *endptr;
+                long novo_prazo = strtol(arg, &endptr, 10);
+
+                if (*endptr != '\0' || novo_prazo <= 0 || novo_prazo > 86400) {
+                    snprintf(resposta, sizeof(resposta),
+                             "ERRO: Prazo invalido. Deve ser um inteiro positivo.\n");
+                } else {
+                    pthread_mutex_lock(&estado_central.mut_estado);
+                    estado_central.prazo_aceita = (int) novo_prazo;
+                    pthread_mutex_unlock(&estado_central.mut_estado);
+
+                    snprintf(resposta, sizeof(resposta),
+                             "Prazo de aceitacao atualizado para %ld segundos (aplica-se a novos pedidos).\n",
+                             novo_prazo);
+                }
+            }
+        }
         else if (strcmp(comando, "pedido") == 0) {
             char *origem = strtok(NULL, " ");
             char *destino = strtok(NULL, " ");
@@ -1245,35 +1369,56 @@ int main(int argc, char *argv[]) {
             char *extra = strtok(NULL, " ");
 
             if (origem == NULL || destino == NULL || peso_str == NULL || extra != NULL) {
-                snprintf(resposta, sizeof(resposta), "ERRO: Formato incorreto. Uso: pedido <origem> <destino> <peso>\n");
+                snprintf(resposta, sizeof(resposta),
+                         "ERRO: Formato incorreto. Uso: pedido <origem> <destino> <peso>\n");
             } else {
                 char *endptr;
                 float peso = strtof(peso_str, &endptr);
 
                 if (*endptr != '\0' || peso <= 0.0f) {
-                    snprintf(resposta, sizeof(resposta), "ERRO: Peso invalido. Deve ser um valor numerico positivo.\n");
+                    snprintf(resposta, sizeof(resposta),
+                             "ERRO: Peso invalido. Deve ser um valor numerico positivo.\n");
                 } else if (strlen(origem) > MAX_LOCAL - 1 || strlen(destino) > MAX_LOCAL - 1) {
-                    snprintf(resposta, sizeof(resposta), "ERRO: Origem e destino nao podem exceder 15 caracteres.\n");
+                    snprintf(resposta, sizeof(resposta),
+                             "ERRO: Origem e destino nao podem exceder 15 caracteres.\n");
                 } else {
                     float distancia_km, valor_euros;
                     char erro[256];
 
-                    // Sem nenhum mutex: a tarifa_pedido adquire o mut_tarifador
+                    // Tarifa fora do mut_estado (adquire apenas mut_tarifador)
                     if (tarifa_pedido(&controlo, &estado_central, origem, destino, peso_str,
                                       &distancia_km, &valor_euros, erro, sizeof(erro)) == 0) {
-                        pthread_mutex_lock(&estado_central.mut_estado);
-                        estado_central.stats.recebidos++;
-                        pthread_mutex_unlock(&estado_central.mut_estado);
+                        static int seq_debug = 1;
+                        int id_debug, idx;
 
-                        snprintf(resposta, sizeof(resposta),
-                                 "PEDIDO TARIFADO -> %s -> %s (%.2f kg): distancia %.1f km, valor %.2f euros\n",
-                                 origem, destino, peso, distancia_km, valor_euros);
+                        pthread_mutex_lock(&estado_central.mut_estado);
+                        do {
+                            id_debug = 90000 + seq_debug++;
+                        } while (procura_pedido(&estado_central, id_debug) != -1);
+
+                        idx = cria_pedido(&estado_central, id_debug, origem, destino,
+                                          peso, distancia_km, valor_euros);
+                        if (idx == -1) {
+                            pthread_mutex_unlock(&estado_central.mut_estado);
+                            snprintf(resposta, sizeof(resposta),
+                                     "ERRO: Limite de %d pedidos por atribuir atingido. Pedido descartado.\n",
+                                     MAX_PEDIDOS_ESPERA);
+                        } else {
+                            estado_central.stats.recebidos++;
+                            anuncia_a_livres(&estado_central, idx, -1);
+                            pthread_mutex_unlock(&estado_central.mut_estado);
+
+                            snprintf(resposta, sizeof(resposta),
+                                     "PEDIDO DEBUG #%d CRIADO E ANUNCIADO -> %s -> %s (%.2f kg): "
+                                     "distancia %.1f km, valor %.2f euros\n",
+                                     id_debug, origem, destino, peso, distancia_km, valor_euros);
+                        }
                     } else {
                         snprintf(resposta, sizeof(resposta), "%s\n", erro);
                     }
                 }
             }
-        }
+        }   
         else {
             snprintf(resposta, sizeof(resposta), "ERRO: Comando desconhecido '%s'\n", comando);
         }
