@@ -135,6 +135,8 @@ typedef struct {
     int recetora_criada;          // 1 se a thread recetora está a correr
     pthread_t tid_recetora;
     DadosRecetora *ptd_recetora;  // dados da thread recetora (flag continua)
+    int temporizador_criada;      // 1 se a thread temporizadora está a correr
+    pthread_t tid_temporizador;
 } DadosControlo;
 
 // Dados passados à thread recetora do CENTRAL_PIPE
@@ -164,6 +166,7 @@ int conta_pedidos_por_atribuir(CentralState *estado);
 
 void *thread_recetora_pipe(void *arg);
 void *thread_estafeta(void *arg);
+void *thread_temporizador(void *arg);
 void desbloqueia_thread_estafeta(EstafetaInfo *e);
 
 #endif

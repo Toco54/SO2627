@@ -20,11 +20,22 @@ void zera_dados_controlo(DadosControlo *pdc) {
     pdc->fd_central_pipe = -1;
     pdc->recetora_criada = 0;
     pdc->ptd_recetora = NULL;
+    pdc->temporizador_criada = 0;
 }
 
 
 // Liberta os recursos registados, pela ordem inversa da criação
 void liberta_recursos(DadosControlo *pdc) {
+
+    if (pdc->temporizador_criada) {
+        terminar_sistema = 1;
+        pthread_mutex_lock(&pdc->estado->mut_estado);
+        pthread_cond_broadcast(&pdc->estado->cond_encerra);
+        pthread_mutex_unlock(&pdc->estado->mut_estado);
+        pthread_join(pdc->tid_temporizador, NULL);
+        pdc->temporizador_criada = 0;
+    }
+    
     // 1. Thread recetora: põe a flag continua a 0 e escreve uma mensagem
     //    no CENTRAL_PIPE para desbloquear o read onde ela está parada
     //    (estratégia do exemplo "Input com threads"); depois espera por ela
@@ -943,6 +954,93 @@ void *thread_recetora_pipe(void *arg) {
 }
 
 
+
+// ============================================================
+// THREAD TEMPORIZADORA (Issue #8)
+// ============================================================
+
+void *thread_temporizador(void *arg) {
+    CentralState *st = (CentralState *) arg;
+    struct timespec ts;
+
+    pthread_mutex_lock(&st->mut_estado);
+
+    while (!terminar_sistema) {
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 1;
+
+        pthread_cond_timedwait(&st->cond_encerra, &st->mut_estado, &ts);
+
+        if (terminar_sistema)
+            break;
+
+
+        // Passo 4: Gestão dos prazos dos pedidos POR_ATRIBUIR
+        for (int i = 0; i < MAX_TOTAL_PEDIDOS; i++) {
+            PedidoInfo *p = &st->pedidos[i];
+
+            if (p->estado == PEDIDO_POR_ATRIBUIR) {
+                p->tempo_restante--;
+
+                if (p->tempo_restante <= 0) {
+                    char texto[256];
+                    int id_exp = p->id;
+
+                    muda_estado_pedido(st, i, PEDIDO_EXPIRADO);
+                    st->stats.expirados++;
+
+                    snprintf(texto, sizeof(texto),
+                             "[PRAZO] Pedido #%d expirou sem ser aceite.", id_exp);
+                    escreve_log(st, texto);
+                }
+            }
+        }
+        // Passo 4: Gestão dos prazos dos pedidos POR_ATRIBUIR
+
+
+        // Passo 5: Deteção de estafetas desaparecidos
+        time_t agora = time(NULL);
+
+        for (int i = 0; i < MAX_ESTAFETAS_LIMITE; i++) {
+            EstafetaInfo *e = &st->estafetas[i];
+
+            if (e->ativo && difftime(agora, e->ultima_atividade) >= TIMEOUT_CENTRAL_SEG) {
+                char texto[256], nome[MAX_USERNAME];
+                int id_ped = e->id_pedido_atual;
+                int ip = (id_ped != -1) ? procura_pedido(st, id_ped) : -1;
+
+                strncpy(nome, e->username, MAX_USERNAME - 1);
+                nome[MAX_USERNAME - 1] = '\0';
+
+                if (ip != -1 && st->pedidos[ip].estado == PEDIDO_EM_CURSO) {
+                    muda_estado_pedido(st, ip, PEDIDO_PERDIDO);
+                    st->stats.perdidos++;
+                    snprintf(texto, sizeof(texto),
+                             "[TIMEOUT] '%s' sem atividade ha >= %d s. Pedido #%d perdido.",
+                             nome, TIMEOUT_CENTRAL_SEG, id_ped);
+                } else {
+                    snprintf(texto, sizeof(texto),
+                             "[TIMEOUT] '%s' sem atividade ha >= %d s. Removido.",
+                             nome, TIMEOUT_CENTRAL_SEG);
+                }
+
+                // Desbloqueia a thread dedicada antes de remover os FIFOs
+                if (st->threads_estafeta[i].criada) {
+                    st->threads_estafeta[i].continua = 0;
+                    desbloqueia_thread_estafeta(e);
+                }
+
+                remove_estafeta(st, i);
+                escreve_log(st, texto);
+            }
+        }
+        // Passo 5: Deteção de estafetas desaparecidos
+    }
+
+    pthread_mutex_unlock(&st->mut_estado);
+    return NULL;
+}
+
 int main(int argc, char *argv[]) {
     DadosControlo controlo;
     CentralState estado_central;
@@ -1071,6 +1169,10 @@ int main(int argc, char *argv[]) {
     if (pthread_create(&controlo.tid_recetora, NULL, thread_recetora_pipe, &dados_recetora) != 0)
         erro_e_encerra(&controlo, "Falha ao criar a thread recetora");
     controlo.recetora_criada = 1;
+
+    if (pthread_create(&controlo.tid_temporizador, NULL, thread_temporizador, &estado_central) != 0)
+        erro_e_encerra(&controlo, "Falha ao criar a thread temporizadora");
+    controlo.temporizador_criada = 1;
 
     printf("--- CONFIGURACOES DA CENTRAL ---\n");
     printf("Max Estafetas: %d\n", estado_central.max_estafetas);
